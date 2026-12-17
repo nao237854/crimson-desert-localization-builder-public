@@ -230,7 +230,7 @@ class PublicSourceTests(unittest.TestCase):
             "lxml",
         ):
             self.assertRegex(lockfile, rf"(?m)^{package}==[^\s]+ \\")
-        self.assertEqual(47, lockfile.count("--hash=sha256:"))
+        self.assertEqual(48, lockfile.count("--hash=sha256:"))
         self.assertIn("--no-deps", build_script)
         self.assertNotIn("--only-binary", build_script)
         self.assertTrue((project_root / "proxy_tools" / "__init__.py").is_file())

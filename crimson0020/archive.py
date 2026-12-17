@@ -91,26 +91,109 @@ def _read_uint32(data: bytes, offset: int, field: str) -> int:
     return struct.unpack_from("<I", data, offset)[0]
 
 
-def _read_named_nodes(data: bytes, start: int, size: int) -> dict[int, tuple[int, str]]:
+def _decode_path_name(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ArchiveFormatError(f"Invalid UTF-8 in 0.pamt path node: {error}.") from error
+
+
+def _read_varint(data: bytes, offset: int, end: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while offset < end and shift <= 28:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, offset
+        shift += 7
+    raise ArchiveFormatError("0.pamt path node section has an invalid length.")
+
+
+def _read_absolute_named_nodes(data: bytes, start: int, size: int) -> dict[int, tuple[int, str]]:
     end = start + size
     _require_range(data, start, size, "path nodes")
     nodes: dict[int, tuple[int, str]] = {}
     offset = start
     while offset < end:
         relative_offset = offset - start
-        _require_range(data, offset, 5, "path node")
+        if offset + 5 > end:
+            raise ArchiveFormatError("0.pamt path node section has an invalid length.")
         parent = struct.unpack_from("<I", data, offset)[0]
+        if parent != 0xFFFFFFFF and parent >= size:
+            raise ArchiveFormatError("0.pamt path node section has an invalid length.")
         name_length = data[offset + 4]
-        _require_range(data, offset + 5, name_length, "path node name")
-        try:
-            name = data[offset + 5 : offset + 5 + name_length].decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise ArchiveFormatError(f"Invalid UTF-8 in 0.pamt path node: {error}.") from error
-        nodes[relative_offset] = (parent, name)
-        offset += 5 + name_length
+        name_end = offset + 5 + name_length
+        if name_end > end:
+            raise ArchiveFormatError("0.pamt path node section has an invalid length.")
+        nodes[relative_offset] = (parent, _decode_path_name(data[offset + 5 : name_end]))
+        offset = name_end
     if offset != end:
         raise ArchiveFormatError("0.pamt path node section has an invalid length.")
     return nodes
+
+
+def _read_varint_named_nodes(data: bytes, start: int, size: int) -> dict[int, tuple[int, str]]:
+    """Read 2.04 path nodes: a LEB128 parent delta, then a UTF-8 suffix.
+
+    Delta 0 is a root. Any other delta is how far back the parent record starts.
+    The suffix bytes are UTF-8, same as the older fixed-width names. A fixed
+    4-byte parent reads the following section length (0xf2 on current language
+    packages) as if it were part of the name.
+    """
+    end = start + size
+    _require_range(data, start, size, "path nodes")
+    nodes: dict[int, tuple[int, str]] = {}
+    offset = start
+    while offset < end:
+        relative_offset = offset - start
+        delta, offset = _read_varint(data, offset, end)
+        if offset >= end:
+            raise ArchiveFormatError("0.pamt path node section has an invalid length.")
+        name_length = data[offset]
+        offset += 1
+        name_end = offset + name_length
+        if name_end > end:
+            raise ArchiveFormatError("0.pamt path node section has an invalid length.")
+        if delta == 0:
+            parent = 0xFFFFFFFF
+        elif delta > relative_offset:
+            raise ArchiveFormatError("0.pamt file entry references an unknown path node.")
+        else:
+            parent = relative_offset - delta
+        nodes[relative_offset] = (parent, _decode_path_name(data[offset:name_end]))
+        offset = name_end
+    if offset != end:
+        raise ArchiveFormatError("0.pamt path node section has an invalid length.")
+    return nodes
+
+
+def _read_name_sections(
+    data: bytes,
+    offset: int,
+    reader,
+) -> tuple[dict[int, tuple[int, str]], dict[int, tuple[int, str]], int]:
+    folder_size = _read_uint32(data, offset, "folder section length")
+    offset += 4
+    folder_nodes = reader(data, offset, folder_size)
+    offset += folder_size
+    node_size = _read_uint32(data, offset, "node section length")
+    offset += 4
+    nodes = reader(data, offset, node_size)
+    offset += node_size
+    return folder_nodes, nodes, offset
+
+
+def _legacy_file_section_fits(data: bytes, offset: int) -> bool:
+    if offset + 8 > len(data):
+        return False
+    folder_count = struct.unpack_from("<I", data, offset)[0]
+    records_end = offset + 8 + folder_count * 16
+    if records_end > len(data):
+        return False
+    remaining = len(data) - records_end
+    return remaining > 0 and remaining % 20 == 0
 
 
 def _build_node_path(nodes: dict[int, tuple[int, str]], node_reference: int) -> str:
@@ -159,18 +242,56 @@ def parse_pamt(pamt_path: Path, paz_directory: Path) -> PamtIndex:
             _require_range(data, offset, 4, "PAZ table separator")
             offset += 4
 
-    folder_size = _read_uint32(data, offset, "folder section length")
-    offset += 4
-    folder_nodes = _read_named_nodes(data, offset, folder_size)
-    offset += folder_size
-    root_names = [name for parent, name in folder_nodes.values() if parent == 0xFFFFFFFF]
-    folder_prefix = root_names[-1] if root_names else ""
+    names_offset = offset
+    legacy_error: ArchiveFormatError | None = None
+    try:
+        folder_nodes, nodes, after_names = _read_name_sections(
+            data, names_offset, _read_absolute_named_nodes
+        )
+    except ArchiveFormatError as error:
+        legacy_error = error
+    else:
+        if _legacy_file_section_fits(data, after_names):
+            entries = _read_legacy_file_entries(
+                data,
+                after_names,
+                pamt_path,
+                paz_directory,
+                paz_count,
+                folder_nodes,
+                nodes,
+            )
+            return PamtIndex(pamt_path, tuple(paz_records), tuple(entries))
 
-    node_size = _read_uint32(data, offset, "node section length")
-    offset += 4
-    nodes = _read_named_nodes(data, offset, node_size)
-    offset += node_size
+    try:
+        folder_nodes, nodes, after_names = _read_name_sections(
+            data, names_offset, _read_varint_named_nodes
+        )
+        entries = _read_relative_file_entries(
+            data,
+            after_names,
+            pamt_path,
+            paz_directory,
+            paz_count,
+            folder_nodes,
+            nodes,
+        )
+    except ArchiveFormatError:
+        if legacy_error is not None:
+            raise legacy_error
+        raise
+    return PamtIndex(pamt_path, tuple(paz_records), tuple(entries))
 
+
+def _read_legacy_file_entries(
+    data: bytes,
+    offset: int,
+    pamt_path: Path,
+    paz_directory: Path,
+    paz_count: int,
+    folder_nodes: dict[int, tuple[int, str]],
+    nodes: dict[int, tuple[int, str]],
+) -> list[PamtEntry]:
     folder_count = _read_uint32(data, offset, "folder record count")
     offset += 8
     folder_record_size = folder_count * 16
@@ -183,6 +304,8 @@ def parse_pamt(pamt_path: Path, paz_directory: Path) -> PamtIndex:
 
     entries: list[PamtEntry] = []
     pamt_base_index = int(pamt_path.stem)
+    root_names = [name for parent, name in folder_nodes.values() if parent == 0xFFFFFFFF]
+    folder_prefix = root_names[-1] if root_names else ""
     while offset < len(data):
         record_offset = offset
         node_reference, paz_offset, comp_size, orig_size, flags = struct.unpack_from(
@@ -207,8 +330,96 @@ def parse_pamt(pamt_path: Path, paz_directory: Path) -> PamtIndex:
                 record_offset=record_offset,
             )
         )
+    return entries
 
-    return PamtIndex(pamt_path, tuple(paz_records), tuple(entries))
+
+def _read_relative_file_entries(
+    data: bytes,
+    offset: int,
+    pamt_path: Path,
+    paz_directory: Path,
+    paz_count: int,
+    folder_nodes: dict[int, tuple[int, str]],
+    nodes: dict[int, tuple[int, str]],
+) -> list[PamtEntry]:
+    folder_count = _read_uint32(data, offset, "folder record count")
+    offset += 4
+    folder_record_size = folder_count * 16
+    _require_range(data, offset, folder_record_size, "folder records")
+    directories: list[tuple[int, int, int]] = []
+    for _index in range(folder_count):
+        _hash, folder_node, first_file, file_count = struct.unpack_from("<IIII", data, offset)
+        offset += 16
+        directories.append((folder_node, first_file, file_count))
+
+    entry_count = _read_uint32(data, offset, "file record count")
+    offset += 4
+    file_record_size = entry_count * 20
+    _require_range(data, offset, file_record_size, "file records")
+    raw_entries: list[tuple[int, int, int, int, int, int]] = []
+    for _index in range(entry_count):
+        record_offset = offset
+        node_reference, paz_offset, comp_size, orig_size, flags = struct.unpack_from(
+            "<IIIII", data, offset
+        )
+        offset += 20
+        raw_entries.append(
+            (record_offset, node_reference, paz_offset, comp_size, orig_size, flags)
+        )
+
+    extension_size = _read_uint32(data, offset, "extension table length")
+    offset += 4
+    _require_range(data, offset, extension_size, "extension table")
+    if offset + extension_size != len(data):
+        raise ArchiveFormatError("0.pamt file record section has an invalid length.")
+    extensions = _decode_path_name(data[offset : offset + extension_size]).split("\x00")
+
+    directory_of: dict[int, str] = {}
+    for folder_node, first_file, file_count in directories:
+        if file_count == 0:
+            continue
+        if first_file >= entry_count or file_count > entry_count - first_file:
+            raise ArchiveFormatError("0.pamt file record section has an invalid length.")
+        directory = _build_node_path(folder_nodes, folder_node)
+        for file_index in range(first_file, first_file + file_count):
+            directory_of[file_index] = directory
+
+    entries: list[PamtEntry] = []
+    pamt_base_index = int(pamt_path.stem)
+    for file_index, (
+        record_offset,
+        node_reference,
+        paz_offset,
+        comp_size,
+        orig_size,
+        flags,
+    ) in enumerate(raw_entries):
+        paz_index = flags & 0xFFFF
+        if paz_index >= paz_count:
+            raise ArchiveFormatError(f"Entry references invalid PAZ index {paz_index}.")
+        extension_index = flags >> 24
+        if extension_index >= len(extensions):
+            raise ArchiveFormatError(
+                f"Entry references invalid extension index {extension_index}."
+            )
+        stem = _build_node_path(nodes, node_reference)
+        directory = directory_of.get(file_index, "")
+        extension = extensions[extension_index]
+        full_path = f"{directory}/{stem}{extension}" if directory else f"{stem}{extension}"
+        paz_number = pamt_base_index + paz_index
+        entries.append(
+            PamtEntry(
+                path=full_path,
+                paz_path=paz_directory / f"{paz_number}.paz",
+                offset=paz_offset,
+                comp_size=comp_size,
+                orig_size=orig_size,
+                flags=flags,
+                paz_index=paz_index,
+                record_offset=record_offset,
+            )
+        )
+    return entries
 
 
 def validate_localization_package(

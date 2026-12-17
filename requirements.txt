@@ -34,7 +34,7 @@ propcache==0.5.2
 pycparser==3.0
 pygtrans==1.6.2
 PySocks==1.7.1
-pythonnet==3.1.0
+pythonnet==3.2.1
 pywebview==6.2.1
 qh3==2.0.3
 requests==2.34.2
