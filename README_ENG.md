@@ -133,7 +133,7 @@ The shortest build path is:
 ```
 
 The script creates an isolated build environment and writes output to a new
-`..\release_onedir_v2.0.0_<timestamp>` directory by default. Pass another output
+`..\release_onedir_v2.0.2_<timestamp>` directory by default. Pass another output
 directory as its first argument when needed:
 
 ```powershell

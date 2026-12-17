@@ -129,7 +129,7 @@ Cách nhanh nhất là chạy:
 ```
 
 Script tạo môi trường build riêng và mặc định ghi kết quả vào thư mục mới dạng
-`..\release_onedir_v2.0.0_<thời-gian>`. Có thể truyền thư mục output khác làm
+`..\release_onedir_v2.0.2_<thời-gian>`. Có thể truyền thư mục output khác làm
 tham số đầu tiên:
 
 ```powershell

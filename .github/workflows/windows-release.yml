@@ -3,7 +3,7 @@ name: Build and publish Windows release
 on:
   push:
     tags:
-      - "v2.0.1"
+      - "v2.0.2"
 
 permissions:
   contents: write
